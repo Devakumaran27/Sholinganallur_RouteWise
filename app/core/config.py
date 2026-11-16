@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: Optional[str] = None
     DATABASE_URL: Optional[str] = None
 
+    # Supabase Auth Configuration
+    SUPABASE_URL: Optional[str] = None
+    SUPABASE_PUBLISHABLE_KEY: Optional[str] = None
+
     # Database Connection Pool Settings
     DB_POOL_MIN_SIZE: int = 2
     DB_POOL_MAX_SIZE: int = 10
@@ -198,6 +202,26 @@ class Settings(BaseSettings):
     def validate_pool_max_size(cls, v: int) -> int:
         if v < 1:
             raise ValueError(f"DB_POOL_MAX_SIZE must be >= 1, got {v}")
+        return v
+
+    @field_validator("SUPABASE_URL", mode="before")
+    @classmethod
+    def validate_supabase_url(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            cleaned = v.strip()
+            return cleaned.rstrip("/") if cleaned else None
+        return v
+
+    @field_validator("SUPABASE_PUBLISHABLE_KEY", mode="before")
+    @classmethod
+    def validate_supabase_publishable_key(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            cleaned = v.strip()
+            return cleaned if cleaned else None
         return v
 
     def __repr__(self) -> str:

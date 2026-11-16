@@ -15,6 +15,7 @@ from app.ai.rag.embeddings.embedding_service import (
     RateLimitError,
     TransientServerError,
 )
+from app.core.auth import get_current_user
 from app.db.pool import get_db
 from app.schemas.rag import ChatRequest, ChatResponse
 from app.services.chat_service import ChatService
@@ -49,6 +50,7 @@ def get_chat_service() -> ChatService:
 async def ask_transit_assistant(
     request: ChatRequest,
     service: ChatService = Depends(get_chat_service),
+    current_user: dict = Depends(get_current_user),
 ) -> ChatResponse:
     """
     Execute grounded transit question answering.
