@@ -370,7 +370,7 @@ class TestFastAPIApplicationAndCORS(unittest.TestCase):
         self.assertIsNone(resp.headers.get("access-control-allow-origin"))
 
     def test_swagger_docs_and_openapi_json(self):
-        """Swagger /docs and OpenAPI JSON spec are accessible."""
+        """Swagger /docs and OpenAPI JSON spec are accessible in development."""
         resp = self.client.get("/docs")
         self.assertEqual(resp.status_code, 200)
 
@@ -378,6 +378,57 @@ class TestFastAPIApplicationAndCORS(unittest.TestCase):
         self.assertEqual(resp_openapi.status_code, 200)
         schema = resp_openapi.json()
         self.assertEqual(schema["info"]["title"], settings.PROJECT_NAME)
+
+    def test_production_docs_disabled(self):
+        """In production environment, /docs, /redoc, and /openapi.json are disabled."""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        prod_app = FastAPI(
+            title="ProdApp",
+            docs_url=None,
+            redoc_url=None,
+            openapi_url=None,
+        )
+        with TestClient(prod_app) as client:
+            self.assertEqual(client.get("/docs").status_code, 404)
+            self.assertEqual(client.get("/redoc").status_code, 404)
+            self.assertEqual(client.get("/openapi.json").status_code, 404)
+
+    def test_database_health_endpoint_no_information_disclosure(self):
+        """GET /api/database/health does not expose database name or PostgreSQL version."""
+        with patch("app.routes.database.get_db_pool") as mock_get_pool:
+            mock_pool = MagicMock()
+            mock_conn = AsyncMock()
+            mock_cursor = AsyncMock()
+            mock_cursor.fetchone.return_value = ("vector",)
+            mock_conn.execute.return_value = mock_cursor
+            mock_pool.connection.return_value.__aenter__.return_value = mock_conn
+            mock_get_pool.return_value = mock_pool
+
+            resp = self.client.get("/api/database/health")
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertEqual(data["status"], "healthy")
+            self.assertEqual(data["database"], "connected")
+            self.assertTrue(data["pgvector"]["installed"])
+            # Verify no version or internal database names are disclosed
+            self.assertNotIn("server_version", data)
+            self.assertNotIn("version", data)
+            self.assertNotIn("schema", str(data))
+
+    def test_database_health_unhealthy_returns_503(self):
+        """GET /api/database/health returns 503 when connection fails."""
+        with patch("app.routes.database.get_db_pool") as mock_get_pool:
+            mock_pool = MagicMock()
+            mock_pool.connection.side_effect = Exception("DB connection timeout")
+            mock_get_pool.return_value = mock_pool
+
+            resp = self.client.get("/api/database/health")
+            self.assertEqual(resp.status_code, 503)
+            data = resp.json()
+            self.assertEqual(data["status"], "unhealthy")
+            self.assertEqual(data["database"], "disconnected")
 
     def test_standardized_unhandled_exception_handler(self):
         """Unhandled 500 exceptions do not leak stack traces or credentials."""

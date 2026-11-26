@@ -1,24 +1,15 @@
-# Web Framework & Server
-fastapi
-uvicorn
-
-# Settings & Environment
-pydantic
-pydantic-settings
-python-dotenv
-
-# Database & Vector Store
-psycopg[binary]
-psycopg-pool
-pgvector
-supabase
-
-# Google Gemini AI & Embeddings (Modern SDK)
-google-genai
-
-# Async HTTP Client & Utilities
-httpx
-
-# Supabase Auth & JWT Security (JWKS verification)
-PyJWT[crypto]
-
+fastapi==0.162.5
+uvicorn==0.54.0
+pydantic==2.14.3
+pydantic-settings==2.16.2
+python-dotenv==1.2.4
+psycopg[binary]==3.3.9
+psycopg-pool==3.3.3
+pgvector==0.5.1
+supabase==2.34.1
+google-genai==3.3.0
+httpx==0.28.1
+PyJWT[crypto]==2.15.1
+langchain-core==0.2.43
+langsmith==0.1.147
+pyyaml==6.0.3

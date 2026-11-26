@@ -1,7 +1,7 @@
 import os
 import re
 from typing import Any, Dict, List, Optional, Union
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,7 +22,6 @@ class Settings(BaseSettings):
     PORT: int = 8000
     LOG_LEVEL: str = "INFO"
 
-    # API Keys & Database Secrets (loaded from environment)
     GEMINI_API_KEY: Optional[str] = None
     DATABASE_URL: Optional[str] = None
 
@@ -61,6 +60,23 @@ class Settings(BaseSettings):
     GEMINI_CHAT_MODEL: str = "gemini-3.5-flash-lite"
     GEMINI_CHAT_TEMPERATURE: float = 0.2
     GEMINI_CHAT_MAX_TOKENS: int = 2048
+
+    # Crowd Advisor & Multi-LLM Provider Configuration (Phase 8)
+    CROWD_CACHE_TTL_SECONDS: int = 86400
+    CROWD_RETRY_ATTEMPTS: int = 3
+    CALENDARIFIC_API_KEY: Optional[str] = None
+    PRIMARY_LLM_PROVIDER: str = "gemini"
+    FALLBACK_LLM_PROVIDERS: str = "groq,nvidia"
+    # Groq configuration
+    GROQ_API_KEY: Optional[str] = None
+    GROQ_CHAT_MODEL: str = "openai/gpt-oss-20b"
+    GROQ_BASE_URL: Optional[str] = None
+    GROQ_TIMEOUT_SECONDS: int = 30
+    # NVIDIA configuration
+    NVIDIA_API_KEY: Optional[str] = None
+    NVIDIA_CHAT_MODEL: str = "nvidia/nemotron-3.5-bolt-e4b"
+    NVIDIA_BASE_URL: Optional[str] = None
+    NVIDIA_TIMEOUT_SECONDS: int = 30
 
     # Backwards-compatibility alias
     @property
@@ -223,6 +239,24 @@ class Settings(BaseSettings):
             cleaned = v.strip()
             return cleaned if cleaned else None
         return v
+
+    @field_validator("ENVIRONMENT", mode="before")
+    @classmethod
+    def validate_environment(cls, v: Any) -> str:
+        if isinstance(v, str):
+            return v.strip().lower()
+        return "development"
+
+    @model_validator(mode="after")
+    def enforce_production_safety(self) -> "Settings":
+        env = (self.ENVIRONMENT or "").strip().lower()
+        if env == "production":
+            # Force DEBUG to False in production regardless of input
+            self.DEBUG = False
+            # Default HOST to 0.0.0.0 in production to accept container traffic
+            if self.HOST == "127.0.0.1":
+                self.HOST = "0.0.0.0"
+        return self
 
     def __repr__(self) -> str:
         """
