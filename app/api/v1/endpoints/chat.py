@@ -64,10 +64,12 @@ async def ask_transit_assistant(
     Returns:
         ChatResponse: Grounded answer with citations, structured context, and limitations.
     """
+    user_id = current_user.get("id") or current_user.get("user_id") if isinstance(current_user, dict) else None
     try:
         return await service.ask(
             question=request.question,
             top_k=request.top_k,
+            user_id=str(user_id) if user_id else None,
         )
     except AuthenticationError as exc:
         logger.error("Chat authentication error: %s", exc)

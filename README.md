@@ -35,7 +35,7 @@ Built on **FastAPI**, **Supabase PostgreSQL with pgvector**, and **Google Gemini
 - **API Framework:** FastAPI, Starlette, Uvicorn
 - **Data Validation & Settings:** Pydantic v2, Pydantic-Settings
 - **Database:** Supabase PostgreSQL with `pgvector` (`extensions` schema)
-- **Database Driver & Pool:** Psycopg 3 (`psycopg`, `psycopg-pool`)
+- **Database Driver & Pool:** Psycopg 3 (`psycopg[binary]==3.3.9`, `psycopg-pool==3.3.3` with `AsyncConnectionPool`). RouteWise strictly utilizes Psycopg 3 with standard PostgreSQL libpq connection strings (`postgresql://...`); `asyncpg` is NOT used.
 - **GenAI & Embeddings:** Google GenAI SDK (`google-genai`), `gemini-3.5-flash`, `gemini-embedding-001`
 - **Testing:** Python `unittest`, `httpx` (FastAPI `TestClient`)
 
@@ -138,18 +138,19 @@ pip install -r requirements.txt
 Create a `.env` file in the root directory. **Never commit secrets to source control.**
 
 ```env
-# Gemini API Configuration
-GEMINI_API_KEY=<your-gemini-api-key>
+# ==========================================
+# Google Gemini API Configuration
+# ==========================================
+GEMINI_API_KEY=<your_gemini_api_key_here>
+GEMINI_CHAT_MODEL=gemini-3.5-flash-lite
+EMBEDDING_MODEL=gemini-embedding-001
 
-# Supabase PostgreSQL Database Connection URL (PgBouncer/Pooler port 5432 or 6543)
-DATABASE_URL=postgresql://<username>:<password>@<host>:5432/<dbname>
-
-# Server & Application Settings
-ENVIRONMENT=development
-DEBUG=True
-HOST=127.0.0.1
-PORT=8000
-LOG_LEVEL=INFO
+# ==========================================
+# Database Configuration (Psycopg 3 AsyncConnectionPool)
+# ==========================================
+# Supabase PostgreSQL connection string (Transaction pooler port 6543 or direct port 5432)
+# Standard libpq connection format (psycopg3 driver; asyncpg is NOT used):
+DATABASE_URL=postgresql://postgres:<password>@db.<project-ref>.supabase.co:5432/postgres
 
 # Database Connection Pool Settings
 DB_POOL_MIN_SIZE=2
@@ -157,13 +158,89 @@ DB_POOL_MAX_SIZE=10
 DB_POOL_TIMEOUT=30.0
 DB_POOL_MAX_IDLE=300.0
 
-# Gemini Model Settings
-GEMINI_CHAT_MODEL=gemini-3.5-flash
-GEMINI_CHAT_TEMPERATURE=0.2
-GEMINI_CHAT_MAX_TOKENS=2048
-EMBEDDING_MODEL=gemini-embedding-001
-EMBEDDING_DIMENSIONS=768
+# ==========================================
+# Supabase Auth Configuration
+# ==========================================
+SUPABASE_URL=https://<your-project-ref>.supabase.co
+SUPABASE_PUBLISHABLE_KEY=<your_supabase_publishable_anon_key>
+SUPABASE_JWT_SECRET=<your_supabase_jwt_secret>
+
+# ==========================================
+# Application & Server Settings
+# ==========================================
+ENVIRONMENT=development
+DEBUG=True
+HOST=127.0.0.1
+PORT=8000
+CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000
+FRONTEND_URL=http://localhost:5173
+LOG_LEVEL=INFO
+
+# ==========================================
+# Crowd Advisor & Multi-LLM Configuration
+# ==========================================
+CALENDARIFIC_API_KEY=<your_calendarific_api_key_here>
+PRIMARY_LLM_PROVIDER=gemini
+FALLBACK_LLM_PROVIDERS=groq,nvidia
+GROQ_API_KEY=<your_groq_api_key_here>
+NVIDIA_API_KEY=<your_nvidia_api_key_here>
+CROWD_CACHE_TTL_SECONDS=86400
+
+# ==========================================
+# RouteWise MCP Access Token Configuration
+# ==========================================
+# Dedicated secret Bearer token protecting the /mcp streamable HTTP transport endpoint
+ROUTEWISE_MCP_ACCESS_TOKEN=<your_mcp_access_token_min_32_chars>
+
+# ==========================================
+# GitHub App Plugin Configuration
+# ==========================================
+GITHUB_APP_ID=<your_github_app_id_here>
+GITHUB_APP_SLUG=<your_github_app_slug_here>
+GITHUB_CLIENT_ID=<your_github_client_id_here>
+GITHUB_CLIENT_SECRET=<your_github_client_secret_here>
+GITHUB_CALLBACK_URL=http://localhost:8000/api/v1/plugins/github/callback
+GITHUB_WEBHOOK_SECRET=<your_github_webhook_secret_here>
+# 32-byte url-safe base64 Fernet key for encrypting stored access tokens at rest
+GITHUB_TOKEN_ENCRYPTION_KEY=<your_fernet_token_encryption_key_here>
+# Dedicated secret (>=16 characters) for cryptographically signing anti-CSRF OAuth state tokens
+GITHUB_OAUTH_STATE_SECRET=<your_oauth_state_secret_here>
 ```
+
+#### Environment Variables Reference Specification
+
+| Variable Name | Purpose | Required / Optional | When Required | Scope |
+| :--- | :--- | :--- | :--- | :--- |
+| `ENVIRONMENT` | Defines runtime execution mode (`development`, `staging`, `production`). In `production`, triggers strict fail-closed validation for all secrets. | Optional (defaults to `development`) | Recommended in all environments; mandatory for production deployments. | **Backend-Only** |
+| `DATABASE_URL` | PostgreSQL connection string for Psycopg 3 connection pool (`postgresql://...`). | **Required** | Mandatory in all environments for DB operations and health probes. | **Backend-Only** |
+| `GITHUB_TOKEN_ENCRYPTION_KEY` | 32 url-safe base64-encoded bytes used by `Fernet` for AES-128-CBC encryption of GitHub user tokens at rest. | **Required** in production | Mandatory in `production`. In `development`, falls back to PBKDF2HMAC derivation if unset. | **Backend-Only** |
+| `GITHUB_OAUTH_STATE_SECRET` | Secret key ($\ge 16$ characters) used for HMAC-SHA256 signing of OAuth state tokens with atomic nonces. | **Required** in production | Mandatory in `production`. In `development`, falls back to development state signing key. | **Backend-Only** |
+| `GITHUB_CLIENT_ID` | OAuth 2.0 client ID from GitHub App settings. | Optional in dev / **Required** for GitHub OAuth | Mandatory when GitHub integration is enabled in production. Mock client IDs are rejected in production. | **Backend-Only** |
+| `GITHUB_CLIENT_SECRET` | OAuth 2.0 client secret from GitHub App settings. | Optional in dev / **Required** for GitHub OAuth | Mandatory when GitHub integration is enabled in production. Mock secrets are rejected in production. | **Backend-Only** |
+| `GITHUB_CALLBACK_URL` | Registered redirect URI for GitHub OAuth code exchange. | Optional (defaults to `http://localhost:8000/api/v1/plugins/github/callback`) | Must match the Authorization callback URL in your registered GitHub App settings. | **Backend-Only** |
+| `GITHUB_APP_ID` | Numerical application ID assigned by GitHub. | Optional | Required if publishing or verifying GitHub App installations and webhook events. | **Backend-Only** |
+| `GITHUB_APP_SLUG` | URL slug identifier for your GitHub App. | Optional | Used for generating installation links and identifying the app. | **Backend-Only** |
+| `GITHUB_WEBHOOK_SECRET` | Secret used to verify GitHub webhook HMAC signatures. | Optional | Required only if consuming inbound webhook events. | **Backend-Only** |
+| `ROUTEWISE_MCP_ACCESS_TOKEN` | Bearer token protecting external HTTP access to the streamable `/mcp` endpoint. | **Required** in production ($\ge 32$ chars) | Mandatory in `production` to prevent unauthorized MCP command execution. In `development`, a fallback dev token is permitted. | **Backend-Only** |
+| `SUPABASE_URL` | Base URL for your Supabase project (e.g. `https://xyz.supabase.co`). | **Required** | Mandatory for Supabase client initialization, token verification, and storage. | **Frontend-Safe** |
+| `SUPABASE_PUBLISHABLE_KEY` | Supabase publishable (anon) API key. | **Required** | Mandatory for client-side API requests and public Supabase gateway calls. | **Frontend-Safe** |
+| `SUPABASE_JWT_SECRET` | Supabase JWT secret used to verify RS256/HS256 user authentication tokens. | Optional | Used for local signature verification of Supabase user JWTs when validating claims. | **Backend-Only** |
+| `GEMINI_API_KEY` | API key from Google AI Studio for Gemini chat and vector embeddings. | **Required** (unless using alternative providers exclusively) | Mandatory for `gemini-embedding-001` RAG embeddings and default Gemini chat synthesis. | **Backend-Only** |
+| `GEMINI_CHAT_MODEL` | Gemini LLM model identifier (default: `gemini-3.5-flash-lite`). | Optional | Used to specify the Gemini generative model. | **Backend-Only** |
+| `EMBEDDING_MODEL` | Embedding model identifier (`gemini-embedding-001`, 768 dimensions). | Optional | Used for transit chunk vector embeddings. | **Backend-Only** |
+| `PRIMARY_LLM_PROVIDER` | Primary LLM provider for Crowd Advisor (`gemini`, `groq`, or `nvidia`). | Optional (defaults to `gemini`) | Selects initial provider in the multi-LLM orchestration pipeline. | **Backend-Only** |
+| `FALLBACK_LLM_PROVIDERS` | Comma-separated list of fallback LLM providers (e.g. `groq,nvidia`). | Optional (defaults to `groq,nvidia`) | Defines failover order if the primary LLM is rate-limited or unavailable. | **Backend-Only** |
+| `GROQ_API_KEY` | API key for Groq Cloud. | Optional | Required if `groq` is active as primary or fallback provider. | **Backend-Only** |
+| `NVIDIA_API_KEY` | API key for NVIDIA NIM API. | Optional | Required if `nvidia` is active as primary or fallback provider. | **Backend-Only** |
+| `CALENDARIFIC_API_KEY` | API key for Calendarific API v2 holiday intelligence. | Optional | Required for live Tamil Nadu public holiday retrieval in Crowd Advisor. | **Backend-Only** |
+| `CROWD_CACHE_TTL_SECONDS` | In-memory cache TTL for Calendarific responses in seconds (default: `86400`). | Optional | Controls holiday caching duration to optimize external API quota. | **Backend-Only** |
+| `DB_POOL_MIN_SIZE` | Minimum connections maintained by Psycopg 3 pool (default: `2`). | Optional | Performance tuning for database pooling. | **Backend-Only** |
+| `DB_POOL_MAX_SIZE` | Maximum connections allowed in Psycopg 3 pool (default: `10`). | Optional | Performance tuning for database pooling. | **Backend-Only** |
+| `DB_POOL_TIMEOUT` | Connection acquisition timeout in seconds (default: `30.0`). | Optional | Timeout threshold before raising pool acquisition error. | **Backend-Only** |
+| `DB_POOL_MAX_IDLE` | Maximum idle connection duration in seconds (default: `300.0`). | Optional | Closes idle connections exceeding this duration. | **Backend-Only** |
+| `FRONTEND_URL` | Base URL of the client application (e.g. `http://localhost:5173`). | Optional (defaults to `http://localhost:5173`) | Used for OAuth redirects and CORS policy configuration. | **Backend-Only** |
+| `CORS_ORIGINS` | Comma-separated list of allowed CORS origins for browser clients. | Optional | Controls browser cross-origin resource sharing access. | **Backend-Only** |
+
 
 ### 3. Database Schema Setup & Ingestion (Initial Setup Only)
 Database schema management and data ingestion are intentionally decoupled from server startup (no automated migrations run at boot):
@@ -219,7 +296,9 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 | Method | Path | Summary | Description |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/` | Root Info | Landing endpoint with system status |
-| `GET` | `/health` | Application Health | General health status for load balancers |
+| `GET` | `/health/live` | Liveness Probe | Kubernetes/container liveness probe returning HTTP 200 `{"status": "alive"}` |
+| `GET` | `/health/ready` | Readiness Probe | Readiness probe testing PostgreSQL connection pool via `SELECT 1;` (HTTP 200 or 503) |
+| `GET` | `/health` | Application Health | General health status for backward compatibility and load balancers |
 | `GET` | `/api/database/health` | Database Health | Supabase connection & pgvector extension check |
 | `GET` | `/api/v1/` | API v1 Directory | Active modules and capabilities listing |
 | `GET` | `/api/v1/stops` | Search Bus Stops | Query bus stops with coordinate filter |
@@ -228,6 +307,14 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 | `GET` | `/api/v1/journey/direct` | Direct Connections | Sholinganallur to T. Nagar direct bus options |
 | `POST` | `/api/v1/rag/search` | Semantic Retrieval | Cosine similarity vector search over `rag_chunks` |
 | `POST` | `/api/v1/chat/ask` | Grounded Q&A | AI conversational assistant with zero hallucination guarantee |
+| `POST` | `/mcp/` | Model Context Protocol | Streamable MCP HTTP endpoint (protected by `ROUTEWISE_MCP_ACCESS_TOKEN`) |
+| `GET` | `/api/v1/plugins/github/connect` | GitHub Connect | Initiates GitHub App OAuth authorization flow |
+| `GET` | `/api/v1/plugins/github/callback` | GitHub Callback | Exchanges authorization code with atomic nonce verification |
+| `GET` | `/api/v1/plugins/github/status` | GitHub Status | Checks whether authenticated user has active GitHub integration |
+| `POST` | `/api/v1/plugins/github/disconnect` | GitHub Disconnect | Revokes GitHub access token and purges local integration data |
+| `GET` | `/api/v1/crowd/holidays` | Crowd Holidays | Public holidays for Tamil Nadu with in-memory caching |
+| `GET` | `/api/v1/crowd/events` | Crowd Events | Combined holidays and curated Chennai transit corridor events |
+| `POST` | `/api/v1/crowd/analyze` | Crowd Risk Analysis | Deterministic crowd risk calculation with multi-LLM advisory |
 
 ---
 
@@ -280,13 +367,35 @@ Follow this verified sequence during live academic evaluation or client demonstr
 
 ## Running Automated Tests
 
-Run the complete test suite (220 automated unit, integration, and security tests):
+Run the complete test suite:
 
 ```bash
 python -m unittest discover -s tests -p "test_*.py"
 ```
 
-Run targeted API test modules:
+### Core Security & Production Readiness Suites
+Run the 5 primary security regression suites verified in Phase 4 & Phase 5:
+```bash
+python -m unittest tests/test_production_security_remediation.py \
+                   tests/test_github_plugin.py \
+                   tests/test_chat_github_integration.py \
+                   tests/test_mcp_server.py \
+                   tests/test_auth.py
+```
+
+### Crowd Advisor & Multi-LLM Suites
+```bash
+# Crowd Advisor, deterministic risk engine, and endpoints:
+python -m unittest tests/test_crowd_advisor.py
+
+# Router and dispatch execution tests:
+python -m unittest tests/test_crowd_router.py
+
+# Multi-LLM failover chain, SSE streaming, and grounding:
+python -m unittest tests/test_multi_llm_validation.py
+```
+
+### Core Transit & RAG Suites
 ```bash
 # Foundation and life-cycle tests:
 python -m unittest tests/test_api_foundation.py
@@ -304,8 +413,15 @@ python -m unittest tests/test_api_chat.py
 python -m unittest tests/test_journey_direct.py
 ```
 
-Run live integration smoke verification:
+### Test Isolation & Opt-In Live Testing
+All automated unit and regression tests run in complete network isolation with external services (GitHub API, Calendarific API, Google GenAI, NVIDIA, Groq) mocked. Automated tests do not require internet access or active 3rd-party API credentials.
+
+To run optional, opt-in live integration tests against live external endpoints:
 ```bash
+# Opt-in live test against Calendarific API v2:
+$env:RUN_LIVE_CALENDARIFIC_TESTS="1"; python -m unittest tests/test_crowd_advisor.py
+
+# Live integration smoke verification against active Supabase DB:
 python scripts/verify_all_apis_step_5_5.py
 ```
 

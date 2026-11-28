@@ -39,7 +39,22 @@ SERVER_NAME = "routewise-crowd-advisor"
 SERVER_VERSION = "1.0.0"
 
 
-def create_mcp_server() -> MCPServer:
+def _normalize_optional_str(val: Optional[str]) -> Optional[str]:
+    """Normalize empty or whitespace-only string values to None for clean domain validation."""
+    if val is None:
+        return None
+    trimmed = val.strip()
+    return trimmed if trimmed else None
+
+
+def _normalize_optional_month(val: Optional[int]) -> Optional[int]:
+    """Normalize safe default month (0) or None to None for clean domain validation."""
+    if val is None or val == 0:
+        return None
+    return val
+
+
+def create_mcp_server(include_github_tools: bool = True) -> MCPServer:
     """
     Factory function that instantiates and registers tools on an official MCP Server.
     All tools reuse existing domain services and enforce Pydantic validation.
@@ -63,11 +78,14 @@ def create_mcp_server() -> MCPServer:
     )
     async def get_tamil_nadu_holidays(
         year: int,
-        month: Optional[int] = None,
+        month: int = 0,
     ) -> Dict[str, Any]:
         """Expose Tamil Nadu holiday intelligence via Calendarific API."""
         try:
-            validated = TamilNaduHolidaysInput(year=year, month=month)
+            validated = TamilNaduHolidaysInput(
+                year=year,
+                month=_normalize_optional_month(month),
+            )
         except ValidationError as val_err:
             return {
                 "status": "error",
@@ -94,11 +112,14 @@ def create_mcp_server() -> MCPServer:
     )
     async def get_event_details(
         date: str,
-        location: Optional[str] = None,
+        location: str = "",
     ) -> Dict[str, Any]:
         """Expose curated Chennai event and gathering intelligence."""
         try:
-            validated = EventDetailsInput(date=date, location=location)
+            validated = EventDetailsInput(
+                date=date,
+                location=_normalize_optional_str(location),
+            )
         except ValidationError as val_err:
             return {
                 "status": "error",
@@ -125,17 +146,17 @@ def create_mcp_server() -> MCPServer:
     )
     async def calculate_crowd_risk(
         date: str,
-        origin: Optional[str] = None,
-        destination: Optional[str] = None,
-        corridor: Optional[str] = None,
+        origin: str = "",
+        destination: str = "",
+        corridor: str = "",
     ) -> Dict[str, Any]:
         """Expose deterministic crowd risk assessment."""
         try:
             validated = CalculateCrowdRiskInput(
                 date=date,
-                origin=origin,
-                destination=destination,
-                corridor=corridor,
+                origin=_normalize_optional_str(origin),
+                destination=_normalize_optional_str(destination),
+                corridor=_normalize_optional_str(corridor),
             )
         except ValidationError as val_err:
             return {
@@ -162,12 +183,15 @@ def create_mcp_server() -> MCPServer:
         description="Look up structured public transit services connecting key hubs in Chennai (e.g. Sholinganallur to T. Nagar). Uses RouteWise verified transit database.",
     )
     async def get_relevant_transit_information(
-        origin: Optional[str] = None,
-        destination: Optional[str] = None,
+        origin: str = "",
+        destination: str = "",
     ) -> Dict[str, Any]:
         """Expose verified transit services and direct corridor bus routes."""
         try:
-            validated = TransitInformationInput(origin=origin, destination=destination)
+            validated = TransitInformationInput(
+                origin=_normalize_optional_str(origin),
+                destination=_normalize_optional_str(destination),
+            )
         except ValidationError as val_err:
             return {
                 "status": "error",
@@ -187,25 +211,29 @@ def create_mcp_server() -> MCPServer:
     # Register GitHub MCP Tools (Phase 7 Plugin Integration)
     # Optional plugin tools: only registered when GitHub integration modules are present.
     # ==========================================================================
-    register_github_tools = None
-    expected_missing_modules = {
-        "app.mcp.github_tools",
-        "app.core.user_context",
-        "app.services.github_service",
-    }
-    try:
-        from app.mcp.github_tools import register_github_mcp_tools as register_github_tools
-    except ModuleNotFoundError as exc:
-        if exc.name in expected_missing_modules:
-            logger.info(
-                "[MCP] Optional GitHub integration tools not loaded (expected dependency unavailable: %s).",
-                exc.name,
+    if include_github_tools:
+        register_github_tools = None
+        expected_missing_modules = {
+            "app.mcp.github_tools",
+            "app.core.user_context",
+            "app.services.github_service",
+        }
+        try:
+            from app.mcp.github_tools import (
+                register_github_mcp_tools as register_github_tools
             )
-        else:
-            raise
+        except ModuleNotFoundError as exc:
+            if exc.name in expected_missing_modules:
+                logger.info(
+                    "[MCP] Optional GitHub integration tools not loaded "
+                    "(expected dependency unavailable: %s).",
+                    exc.name,
+                )
+            else:
+                raise
 
-    if register_github_tools is not None:
-        register_github_tools(server)
+        if register_github_tools is not None:
+            register_github_tools(server)
 
     return server
 
@@ -351,11 +379,17 @@ def create_fresh_mcp_raw_app(server: Optional[MCPServer] = None) -> Starlette:
     global _mcp_raw_app_instance
     active_server = server or get_mcp_server()
     sec = TransportSecuritySettings(enable_dns_rebinding_protection=False)
-    _mcp_raw_app_instance = active_server.streamable_http_app(
+    raw_app = active_server.streamable_http_app(
         streamable_http_path="/",
         transport_security=sec,
     )
-    return _mcp_raw_app_instance
+
+    # Keep the existing singleton reference reserved for the default server.
+    # A separately supplied server gets its own app without replacing it.
+    if server is None:
+        _mcp_raw_app_instance = raw_app
+
+    return raw_app
 
 
 def get_mcp_raw_app(server: Optional[MCPServer] = None, force_new: bool = False) -> Starlette:
@@ -364,8 +398,14 @@ def get_mcp_raw_app(server: Optional[MCPServer] = None, force_new: bool = False)
     Configured with DNS rebinding protection compatible with single-port Render deployments.
     """
     global _mcp_raw_app_instance
-    if _mcp_raw_app_instance is None or force_new or server is not None:
+
+    # An explicit server always receives a separate application instance.
+    if server is not None:
         return create_fresh_mcp_raw_app(server=server)
+
+    if _mcp_raw_app_instance is None or force_new:
+        return create_fresh_mcp_raw_app()
+
     return _mcp_raw_app_instance
 
 
