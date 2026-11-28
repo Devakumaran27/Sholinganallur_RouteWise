@@ -6,7 +6,7 @@ Purpose: Master API v1 router for Sholinganallur_RouteWise.
 
 from fastapi import APIRouter, status
 
-from app.api.v1.endpoints import chat, crowd, departures, journey, rag, stops
+from app.api.v1.endpoints import chat, crowd, departures, journey, plugins, rag, stops
 
 api_v1_router = APIRouter(prefix="/api/v1")
 
@@ -21,7 +21,7 @@ async def api_v1_info():
     """
     Returns API v1 status and module directory.
     Structured transit APIs (Step 5.2), Semantic RAG retrieval (Step 5.3),
-    Grounded Gemini Chat Q&A (Step 5.4), and Crowd Advisor (Phase 8) are active.
+    Grounded Gemini Chat Q&A (Step 5.4), Crowd Advisor (Phase 8), and Plugins (Phase 7) are active.
     """
     return {
         "api_version": "v1",
@@ -34,6 +34,7 @@ async def api_v1_info():
             "rag": "Active (pgvector semantic chunk search)",
             "chat": "Active (Gemini-powered grounded Q&A)",
             "crowd": "Active (Crowd risk & festival advisor)",
+            "plugins": "Active (ChatGPT-style plugin directory & GitHub integration)",
         },
     }
 
@@ -51,3 +52,6 @@ api_v1_router.include_router(chat.router)
 
 # Register Phase 8 Crowd Advisor router
 api_v1_router.include_router(crowd.router)
+
+# Register Phase 7 Plugins router
+api_v1_router.include_router(plugins.router)

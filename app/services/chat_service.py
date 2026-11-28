@@ -7,6 +7,7 @@ Purpose: Grounded question-answering service integrating semantic RAG retrieval,
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from typing import Any, Dict, List, Optional
@@ -24,12 +25,32 @@ from app.ai.rag.embeddings.embedding_service import (
     sanitize_sensitive_data,
 )
 from app.core.config import settings
+from app.core.user_context import authenticated_user_scope
 from app.db.pool import get_db_pool
 from app.schemas.rag import ChatGroundingSource, ChatResponse
+from app.services.github_service import github_service
 from app.services.rag_service import RAGService
 from app.services.transit_service import TransitService
 
 logger = logging.getLogger(__name__)
+
+GITHUB_SYSTEM_INSTRUCTION = """You are RouteWise AI's GitHub Assistant.
+You assist the authenticated RouteWise user by inspecting their connected GitHub repositories, source code, files, branches, issues, and pull requests using the provided GitHub tools.
+
+CRITICAL OPERATIONAL RULES:
+1. Tool-Grounded Facts: Base your responses strictly on actual data retrieved via the GitHub tools. Never hallucinate or fabricate repositories, branches, commits, file contents, issues, or pull requests.
+2. Tool Selection:
+   - When asked to list repositories, use `github_list_repositories`.
+   - When asked about repository architecture, inspect the repository details, files, and key files (e.g., README.md, package.json, architecture docs) using `github_list_repositories`, `github_read_repository_files`, and `github_read_file_contents`.
+   - When asked about issues, use `github_list_issues`.
+   - When asked about pull requests, use `github_list_pull_requests`.
+   - When asked to find a function or inspect code, use `github_read_repository_files` and `github_read_file_contents`.
+   - When asked about project purpose or README, use `github_read_file_contents` for README.md.
+3. Multi-turn Tool Usage: If you need to read multiple files or check repository files first to answer the user's question, execute the necessary tools sequentially.
+4. User Context: Do NOT invent or guess user IDs. Tool calls run under the authenticated user's trusted context.
+5. Error Handling: If a repository, file, or branch is not found or inaccessible, clearly explain the issue to the user.
+6. Tone: Be concise, clear, structured, and developer-friendly with markdown formatting.
+"""
 
 
 class ChatService:
@@ -86,21 +107,29 @@ class ChatService:
         conn: Optional[psycopg.AsyncConnection] = None,
         question: str = "",
         top_k: int = 4,
+        user_id: Optional[str] = None,
     ) -> ChatResponse:
         """
-        Processes a passenger's transport question and produces a grounded answer.
+        Processes a commuter transport question or GitHub repository query and produces
+        a grounded answer.
 
         Args:
             conn: Optional active PostgreSQL connection. If None, acquires a pooled connection
                   strictly for the database retrieval phase and releases it before Gemini generation.
             question: Passenger's question in natural language.
             top_k: Maximum number of semantic RAG chunks to retrieve (1-10).
+            user_id: Optional authenticated RouteWise user UUID.
 
         Returns:
             ChatResponse: Grounded answer with grounding sources and structured data.
         """
         clean_q = question.strip()
         if len(clean_q) < 2:
+            raise InvalidRequestError("Question must be at least 2 characters long.")
+
+        # Dual-intent routing: detect GitHub queries vs Transit queries
+        if self._is_github_intent(clean_q):
+            return await self._handle_github_chat(question=clean_q, user_id=user_id)
             raise InvalidRequestError("Question must be at least 2 characters long.")
 
         # 1 & 2. Database retrieval phase: query semantic RAG chunks & structured GTFS data
@@ -440,3 +469,281 @@ class ChatService:
             raise InvalidRequestError(msg, original_error=exc, status_code=status_code)
         else:
             raise TransientServerError(msg, original_error=exc, status_code=status_code)
+
+    @staticmethod
+    def _is_github_intent(question: str) -> bool:
+        """
+        Determines whether the user's query is directed at GitHub repositories,
+        issues, pull requests, branches, code files, or architecture versus public transit.
+        """
+        q = question.lower().strip()
+        patterns = [
+            r"\bgithub\b",
+            r"\brepos?(?:itor(?:y|ies))?\b",
+            r"\bbranches?\b",
+            r"\bpull\s*requests?\b",
+            r"\bprs?\b",
+            r"\bissues?\b",
+            r"\breadme(?:\.md)?\b",
+            r"\bcodebase\b",
+            r"\bfunctions?\s+(?:in|of)\b",
+            r"\bcommit(?:s|ted)?\b",
+            r"\bclone\b",
+            r"\bfork(?:s|ed)?\b",
+        ]
+        for pattern in patterns:
+            if re.search(pattern, q):
+                return True
+        return False
+
+    def _clean_schema_for_gemini(self, input_schema: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Sanitizes an MCP Pydantic input schema for Google Gemini function declarations.
+        Strips user_id to enforce trusted context and normalizes types.
+        """
+        props = {}
+        for k, v in input_schema.get("properties", {}).items():
+            if k == "user_id":
+                continue
+            p = dict(v)
+            if "anyOf" in p:
+                p["type"] = "STRING"
+                p.pop("anyOf", None)
+            else:
+                p["type"] = p.get("type", "STRING").upper()
+            p.pop("title", None)
+            props[k] = p
+        req = [r for r in input_schema.get("required", []) if r != "user_id"]
+        return {"type": "OBJECT", "properties": props, "required": req}
+
+    def _build_gemini_tools(self, mcp_tools: List[Any]) -> List[types.Tool]:
+        """Builds Gemini types.Tool declarations from registered MCP tools."""
+        function_declarations = []
+        for t in mcp_tools:
+            if t.name.startswith("github_"):
+                cleaned_schema = self._clean_schema_for_gemini(t.input_schema)
+                fd = types.FunctionDeclaration(
+                    name=t.name,
+                    description=t.description,
+                    parameters=cleaned_schema,
+                )
+                function_declarations.append(fd)
+        return [types.Tool(function_declarations=function_declarations)]
+
+    @staticmethod
+    def _parse_mcp_call_result(call_result: Any) -> Dict[str, Any]:
+        """Parses the MCP CallToolResult content into a dictionary."""
+        if getattr(call_result, "is_error", False):
+            error_msg = "Tool execution encountered an error."
+            if getattr(call_result, "content", None) and hasattr(call_result.content[0], "text"):
+                error_msg = call_result.content[0].text
+            return {"status": "error", "message": error_msg}
+
+        if getattr(call_result, "content", None) and len(call_result.content) > 0:
+            first_content = call_result.content[0]
+            if hasattr(first_content, "text"):
+                text_data = first_content.text
+                try:
+                    return json.loads(text_data)
+                except Exception:
+                    return {"status": "success", "raw_text": text_data}
+        return {"status": "success"}
+
+    async def _handle_github_chat(
+        self,
+        question: str,
+        user_id: Optional[str] = None,
+    ) -> ChatResponse:
+        """
+        Orchestrates GitHub question answering via Gemini function calling and MCP tools.
+        Enforces strict user identity isolation and token protection.
+        """
+        # 1. Verify user authentication
+        if not user_id:
+            return ChatResponse(
+                question=question,
+                answer=(
+                    "Authentication is required to access your GitHub repositories. "
+                    "Please sign in to RouteWise."
+                ),
+                grounding_sources=[],
+                structured_context_used=None,
+                limitations=["Authentication required."],
+            )
+
+        # 2. Verify GitHub integration status
+        try:
+            status_data = await github_service.get_connection_status(user_id)
+        except Exception as exc:
+            logger.warning("[GitHub Chat] Connection status check failed for user %s: %s", user_id, exc)
+            status_data = {"connected": False}
+
+        if not status_data.get("connected", False):
+            return ChatResponse(
+                question=question,
+                answer=(
+                    "You have not connected your GitHub account to RouteWise yet. "
+                    "Please navigate to the Plugins page (/plugins) and click 'Add' on the GitHub plugin "
+                    "to authorize RouteWise to access your permitted repositories."
+                ),
+                grounding_sources=[],
+                structured_context_used={"github_status": "not_connected"},
+                limitations=["Requires active GitHub OAuth connection under the Plugins page."],
+            )
+
+        # 3. Discover and format GitHub MCP tools for Gemini
+        try:
+            all_tools = await self.mcp_server.list_tools()
+        except Exception as exc:
+            logger.error("[GitHub Chat] Could not list MCP tools: %s", exc)
+            all_tools = []
+
+        gemini_tools = self._build_gemini_tools(all_tools)
+
+        # 4. Configure Gemini with GitHub system instructions and tools
+        config_params = {
+            "system_instruction": GITHUB_SYSTEM_INSTRUCTION,
+            "temperature": 0.2,
+            "max_output_tokens": 2048,
+            "tools": gemini_tools,
+        }
+        if "lite" not in self.model_name.lower():
+            try:
+                config_params["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            except Exception:
+                pass
+
+        config = types.GenerateContentConfig(**config_params)
+
+        contents: List[types.Content] = [
+            types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=question)],
+            )
+        ]
+
+        max_iterations = 5
+        iterations = 0
+        tools_executed: List[Dict[str, Any]] = []
+        grounding_sources: List[ChatGroundingSource] = []
+        final_answer = ""
+
+        # 5. Execute function-calling loop inside authenticated user scope
+        async with authenticated_user_scope(user_id):
+            while iterations < max_iterations:
+                iterations += 1
+
+                # Async call to Gemini with non-blocking thread offloading
+                try:
+                    response = await asyncio.to_thread(
+                        self.client.models.generate_content,
+                        model=self.model_name,
+                        contents=contents,
+                        config=config,
+                    )
+                except errors.APIError as api_err:
+                    self._classify_and_raise_api_error(api_err)
+                except Exception as exc:
+                    logger.error("[GitHub Chat] Gemini generation failure: %s", exc)
+                    raise
+
+                if not response:
+                    raise InvalidRequestError("Gemini returned an empty response.")
+
+                # Check for function calls
+                function_calls = getattr(response, "function_calls", None)
+                if not function_calls:
+                    final_answer = (response.text or "").strip()
+                    break
+
+                # Add model's candidate turn with function call parts to contents
+                if response.candidates and response.candidates[0].content:
+                    contents.append(response.candidates[0].content)
+
+                # Execute all requested function calls
+                response_parts: List[types.Part] = []
+                for fc in function_calls:
+                    tool_name = fc.name
+                    raw_args = dict(fc.args) if fc.args else {}
+
+                    # Sanitize arguments: enforce authenticated user identity
+                    tool_args = {k: v for k, v in raw_args.items() if k != "user_id"}
+                    tool_args["user_id"] = user_id
+
+                    try:
+                        call_res = await self.mcp_server.call_tool(tool_name, tool_args)
+                        parsed_res = self._parse_mcp_call_result(call_res)
+                    except Exception as tool_exc:
+                        logger.error("[GitHub Chat] MCP tool '%s' error: %s", tool_name, tool_exc)
+                        parsed_res = {"status": "error", "message": str(tool_exc)}
+
+                    tools_executed.append({
+                        "tool": tool_name,
+                        "args": {k: v for k, v in tool_args.items() if k != "user_id"},
+                        "status": parsed_res.get("status", "unknown"),
+                    })
+
+                    # Extract grounding source metadata
+                    if tool_name == "github_list_repositories" and "repositories" in parsed_res:
+                        for repo in parsed_res.get("repositories", [])[:5]:
+                            repo_name = repo.get("name") or repo.get("full_name") or "repo"
+                            grounding_sources.append(
+                                ChatGroundingSource(
+                                    chunk_id=str(repo.get("id", repo_name)),
+                                    document_id=repo.get("full_name", repo_name),
+                                    title=f"GitHub Repository: {repo_name}",
+                                    similarity=1.0,
+                                )
+                            )
+                    elif "owner" in tool_args and "repo" in tool_args:
+                        ref_title = f"{tool_name}: {tool_args['owner']}/{tool_args['repo']}"
+                        if "path" in tool_args and tool_args["path"]:
+                            ref_title += f" ({tool_args['path']})"
+                        grounding_sources.append(
+                            ChatGroundingSource(
+                                chunk_id=f"{tool_args['owner']}/{tool_args['repo']}",
+                                document_id=tool_name,
+                                title=ref_title,
+                                similarity=1.0,
+                            )
+                        )
+
+                    response_parts.append(
+                        types.Part.from_function_response(
+                            name=tool_name,
+                            response={"result": parsed_res},
+                        )
+                    )
+
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=response_parts,
+                    )
+                )
+            else:
+                logger.warning("[GitHub Chat] Exceeded max tool-calling iterations (%d)", max_iterations)
+                try:
+                    summary_resp = await asyncio.to_thread(
+                        self.client.models.generate_content,
+                        model=self.model_name,
+                        contents=contents,
+                        config=config,
+                    )
+                    final_answer = (summary_resp.text or "").strip()
+                except Exception:
+                    final_answer = "Completed maximum tool execution steps. Information was retrieved from GitHub."
+
+        if not final_answer:
+            final_answer = "I retrieved the requested information from your GitHub account, but could not synthesize a detailed answer."
+
+        return ChatResponse(
+            question=question,
+            answer=final_answer,
+            grounding_sources=grounding_sources,
+            structured_context_used={"github_tools_executed": tools_executed} if tools_executed else None,
+            limitations=[
+                "Information retrieved live from authenticated user's GitHub integration.",
+                "Repository access is restricted to permissions authorized by the user.",
+            ],
+        )
