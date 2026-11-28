@@ -13,3 +13,4 @@ PyJWT[crypto]==2.15.1
 langchain-core==0.2.43
 langsmith==0.1.147
 pyyaml==6.0.3
+mcp==2.3.0

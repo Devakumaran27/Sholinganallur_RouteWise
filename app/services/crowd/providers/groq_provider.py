@@ -47,6 +47,7 @@ class GroqProvider(BaseLLMProvider):
         self,
         prompt: str,
         system_prompt: Optional[str] = None,
+        **kwargs: Any,
     ) -> str:
         """Generate a full response using Groq's chat completion endpoint.
         The request follows the OpenAI-compatible schema. If the provider is

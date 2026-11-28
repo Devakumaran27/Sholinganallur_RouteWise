@@ -120,6 +120,8 @@ class MultiLLMOrchestrator:
         self,
         prompt: str,
         system_prompt: Optional[str] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_executor: Optional[Any] = None,
     ) -> Tuple[str, str]:
         """
         Execute generation across provider chain with bounded retries per provider.
@@ -145,7 +147,24 @@ class MultiLLMOrchestrator:
                         attempt,
                         self.max_retries,
                     )
-                    text = await provider.generate(prompt=prompt, system_prompt=system_prompt)
+                    if tools is not None:
+                        try:
+                            text = await provider.generate(
+                                prompt=prompt,
+                                system_prompt=system_prompt,
+                                tools=tools,
+                                tool_executor=tool_executor,
+                            )
+                        except TypeError:
+                            text = await provider.generate(
+                                prompt=prompt,
+                                system_prompt=system_prompt,
+                            )
+                    else:
+                        text = await provider.generate(
+                            prompt=prompt,
+                            system_prompt=system_prompt,
+                        )
                     return text, provider.provider_name
 
                 except Exception as exc:

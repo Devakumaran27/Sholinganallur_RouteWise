@@ -30,6 +30,7 @@ class BaseLLMProvider(ABC):
         self,
         prompt: str,
         system_prompt: Optional[str] = None,
+        **kwargs: Any,
     ) -> str:
         """Generate a complete text response asynchronously."""
         pass

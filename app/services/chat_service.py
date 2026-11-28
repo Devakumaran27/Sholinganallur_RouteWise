@@ -47,12 +47,14 @@ class ChatService:
         rag_service: Optional[RAGService] = None,
         model_name: Optional[str] = None,
         api_key: Optional[str] = None,
+        mcp_server: Optional[Any] = None,
     ) -> None:
         """
         Initialize ChatService with Google GenAI client and RAGService.
         """
         self.model_name = model_name or settings.GEMINI_CHAT_MODEL
         self.rag_service = rag_service or RAGService()
+        self._mcp_server_override = mcp_server
 
         if client is not None:
             self.client = client
@@ -70,6 +72,14 @@ class ChatService:
                     f"Failed to initialize Google GenAI client: {exc}",
                     original_error=exc,
                 )
+
+    @property
+    def mcp_server(self) -> Any:
+        """Resolves the active MCPServer instance."""
+        if self._mcp_server_override is not None:
+            return self._mcp_server_override
+        from app.mcp.server import get_mcp_server
+        return get_mcp_server()
 
     async def ask(
         self,

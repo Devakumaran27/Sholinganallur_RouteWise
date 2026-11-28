@@ -67,6 +67,9 @@ class Settings(BaseSettings):
     CALENDARIFIC_API_KEY: Optional[str] = None
     PRIMARY_LLM_PROVIDER: str = "gemini"
     FALLBACK_LLM_PROVIDERS: str = "groq,nvidia"
+    # Crowd Advisor-specific LLM provider configuration (NVIDIA primary with Groq/Gemini fallbacks)
+    CROWD_ADVISOR_PRIMARY_PROVIDER: str = "nvidia"
+    CROWD_ADVISOR_FALLBACK_PROVIDERS: str = "groq,gemini"
     # Groq configuration
     GROQ_API_KEY: Optional[str] = None
     GROQ_CHAT_MODEL: str = "openai/gpt-oss-20b"
@@ -77,6 +80,9 @@ class Settings(BaseSettings):
     NVIDIA_CHAT_MODEL: str = "nvidia/nemotron-3.5-bolt-e4b"
     NVIDIA_BASE_URL: Optional[str] = None
     NVIDIA_TIMEOUT_SECONDS: int = 30
+
+    # Dedicated RouteWise Model Context Protocol (MCP) Access Token
+    ROUTEWISE_MCP_ACCESS_TOKEN: Optional[str] = None
 
     # Backwards-compatibility alias
     @property

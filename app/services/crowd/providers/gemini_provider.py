@@ -55,6 +55,7 @@ class GeminiProvider(BaseLLMProvider):
         self,
         prompt: str,
         system_prompt: Optional[str] = None,
+        **kwargs: Any,
     ) -> str:
         """Generate complete natural language text."""
         if not self.is_configured:

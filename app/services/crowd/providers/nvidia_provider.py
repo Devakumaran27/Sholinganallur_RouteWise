@@ -47,9 +47,13 @@ class NvidiaProvider(BaseLLMProvider):
         self,
         prompt: str,
         system_prompt: Optional[str] = None,
+        tools: Optional[list] = None,
+        tool_executor: Optional[Any] = None,
+        **kwargs: Any,
     ) -> str:
         """Generate a full response using NVIDIA NIM chat completion endpoint.
-        Uses OpenAI-compatible schema. Raises RuntimeError if not configured.
+        Uses OpenAI-compatible schema and supports native tool-calling with MCP tools.
+        Raises RuntimeError if not configured.
         """
         if not self.is_configured:
             raise RuntimeError("NVIDIA provider is not configured.")
@@ -59,11 +63,30 @@ class NvidiaProvider(BaseLLMProvider):
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
-        payload = {
+        payload: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
             "temperature": 0.2,
         }
+
+        # Format tools if provided
+        if tools:
+            formatted_tools = []
+            for t in tools:
+                if isinstance(t, dict) and "type" in t and "function" in t:
+                    formatted_tools.append(t)
+                elif isinstance(t, dict):
+                    formatted_tools.append({
+                        "type": "function",
+                        "function": {
+                            "name": t.get("name", ""),
+                            "description": t.get("description", ""),
+                            "parameters": t.get("parameters") or t.get("input_schema") or {},
+                        }
+                    })
+            if formatted_tools:
+                payload["tools"] = formatted_tools
+                payload["tool_choice"] = "auto"
 
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             try:
@@ -74,7 +97,52 @@ class NvidiaProvider(BaseLLMProvider):
                 )
                 response.raise_for_status()
                 data = response.json()
-                return data["choices"][0]["message"]["content"]
+                choice = data["choices"][0]
+                message = choice["message"]
+
+                # Handle tool calls if selected by NVIDIA model
+                tool_calls = message.get("tool_calls")
+                if tool_calls and tool_executor:
+                    messages.append(message)
+                    for tc in tool_calls:
+                        fn = tc.get("function", {})
+                        t_name = fn.get("name", "")
+                        raw_args = fn.get("arguments", "{}")
+                        try:
+                            t_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                        except Exception:
+                            t_args = {}
+
+                        tool_res = await tool_executor(t_name, t_args)
+                        if isinstance(tool_res, str):
+                            res_str = tool_res
+                        elif hasattr(tool_res, "content") and tool_res.content:
+                            res_str = tool_res.content[0].text if hasattr(tool_res.content[0], "text") else str(tool_res.content[0])
+                        else:
+                            res_str = json.dumps(tool_res)
+
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", ""),
+                            "content": res_str,
+                        })
+
+                    # Second turn: Generate final natural language advisory grounded in tool results
+                    followup_payload = {
+                        "model": self._model,
+                        "messages": messages,
+                        "temperature": 0.2,
+                    }
+                    followup_resp = await client.post(
+                        f"{self._base_url}/chat/completions",
+                        headers={"Authorization": f"Bearer {self._api_key}"},
+                        json=followup_payload,
+                    )
+                    followup_resp.raise_for_status()
+                    followup_data = followup_resp.json()
+                    return followup_data["choices"][0]["message"].get("content", "") or ""
+
+                return message.get("content", "") or ""
             except Exception as exc:
                 raise RuntimeError(str(exc)) from exc
 
