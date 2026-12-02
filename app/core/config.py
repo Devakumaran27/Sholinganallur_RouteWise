@@ -60,6 +60,15 @@ class Settings(BaseSettings):
     GEMINI_CHAT_MODEL: str = "gemini-3.5-flash-lite"
     GEMINI_CHAT_TEMPERATURE: float = 0.2
     GEMINI_CHAT_MAX_TOKENS: int = 2048
+    GEMINI_CHAT_TIMEOUT_MS: int = 30000
+    GEMINI_GITHUB_TIMEOUT_MS: int = 45000
+
+    @field_validator("GEMINI_CHAT_TIMEOUT_MS", "GEMINI_GITHUB_TIMEOUT_MS")
+    @classmethod
+    def validate_positive_timeout_ms(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("Gemini HTTP timeout_ms must be a positive integer.")
+        return v
 
     # Crowd Advisor & Multi-LLM Provider Configuration (Phase 8)
     CROWD_CACHE_TTL_SECONDS: int = 86400

@@ -7,10 +7,9 @@ Purpose: Grounded question-answering service integrating semantic RAG retrieval,
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from google import genai
 from google.genai import errors, types
@@ -28,29 +27,22 @@ from app.core.config import settings
 from app.core.user_context import authenticated_user_scope
 from app.db.pool import get_db_pool
 from app.schemas.rag import ChatGroundingSource, ChatResponse
+
+if TYPE_CHECKING:
+    from app.graph.state import RouteWiseState
+from app.services.github_chat_helpers import (
+    GITHUB_SYSTEM_INSTRUCTION,
+    build_gemini_github_tools,
+    classify_and_raise_gemini_api_error,
+    clean_schema_for_gemini,
+    extract_github_grounding_sources,
+    parse_mcp_call_result,
+)
 from app.services.github_service import github_service
 from app.services.rag_service import RAGService
 from app.services.transit_service import TransitService
 
 logger = logging.getLogger(__name__)
-
-GITHUB_SYSTEM_INSTRUCTION = """You are RouteWise AI's GitHub Assistant.
-You assist the authenticated RouteWise user by inspecting their connected GitHub repositories, source code, files, branches, issues, and pull requests using the provided GitHub tools.
-
-CRITICAL OPERATIONAL RULES:
-1. Tool-Grounded Facts: Base your responses strictly on actual data retrieved via the GitHub tools. Never hallucinate or fabricate repositories, branches, commits, file contents, issues, or pull requests.
-2. Tool Selection:
-   - When asked to list repositories, use `github_list_repositories`.
-   - When asked about repository architecture, inspect the repository details, files, and key files (e.g., README.md, package.json, architecture docs) using `github_list_repositories`, `github_read_repository_files`, and `github_read_file_contents`.
-   - When asked about issues, use `github_list_issues`.
-   - When asked about pull requests, use `github_list_pull_requests`.
-   - When asked to find a function or inspect code, use `github_read_repository_files` and `github_read_file_contents`.
-   - When asked about project purpose or README, use `github_read_file_contents` for README.md.
-3. Multi-turn Tool Usage: If you need to read multiple files or check repository files first to answer the user's question, execute the necessary tools sequentially.
-4. User Context: Do NOT invent or guess user IDs. Tool calls run under the authenticated user's trusted context.
-5. Error Handling: If a repository, file, or branch is not found or inaccessible, clearly explain the issue to the user.
-6. Tone: Be concise, clear, structured, and developer-friendly with markdown formatting.
-"""
 
 
 class ChatService:
@@ -87,7 +79,10 @@ class ChatService:
                     "Cannot initialize Gemini chat service."
                 )
             try:
-                self.client = genai.Client(api_key=resolved_key)
+                self.client = genai.Client(
+                    api_key=resolved_key,
+                    http_options=types.HttpOptions(timeout=settings.GEMINI_CHAT_TIMEOUT_MS),
+                )
             except Exception as exc:
                 raise AuthenticationError(
                     f"Failed to initialize Google GenAI client: {exc}",
@@ -102,6 +97,44 @@ class ChatService:
         from app.mcp.server import get_mcp_server
         return get_mcp_server()
 
+    def _build_graph(self, conn: Optional[psycopg.AsyncConnection] = None) -> Any:
+        """
+        Builds a request-isolated compiled LangGraph workflow using this
+        ChatService instance's injected dependencies.
+        """
+        from app.graph.graph import build_routewise_graph
+        from app.graph.nodes.github_tool_node import create_github_tool_node
+        from app.graph.nodes.rag_node import create_rag_node
+        from app.graph.nodes.transit_synthesis_node import create_transit_synthesis_node
+
+        embedding_service = getattr(self.rag_service, "embedding_service", None)
+        query_embedder = getattr(embedding_service, "embed_query", None) if embedding_service is not None else None
+
+        rag_node = create_rag_node(
+            rag_service=self.rag_service,
+            pool_getter=lambda: get_db_pool(),
+            structured_context_fetcher=self._fetch_structured_context,
+            conn_override=conn,
+            query_embedder=query_embedder,
+        )
+        transit_synthesis_node = create_transit_synthesis_node(
+            client=self.client,
+            model_name=self.model_name,
+            timeout_ms=settings.GEMINI_CHAT_TIMEOUT_MS,
+        )
+        github_tool_node = create_github_tool_node(
+            client=self.client,
+            mcp_server=self.mcp_server,
+            model_name=self.model_name,
+            github_status_checker=lambda uid: github_service.get_connection_status(uid),
+            timeout_ms=settings.GEMINI_GITHUB_TIMEOUT_MS,
+        )
+        return build_routewise_graph(
+            rag_node=rag_node,
+            github_tool_node=github_tool_node,
+            transit_synthesis_node=transit_synthesis_node,
+        )
+
     async def ask(
         self,
         conn: Optional[psycopg.AsyncConnection] = None,
@@ -111,7 +144,7 @@ class ChatService:
     ) -> ChatResponse:
         """
         Processes a commuter transport question or GitHub repository query and produces
-        a grounded answer.
+        a grounded answer via the compiled RouteWise LangGraph workflow.
 
         Args:
             conn: Optional active PostgreSQL connection. If None, acquires a pooled connection
@@ -127,82 +160,39 @@ class ChatService:
         if len(clean_q) < 2:
             raise InvalidRequestError("Question must be at least 2 characters long.")
 
-        # Dual-intent routing: detect GitHub queries vs Transit queries
-        if self._is_github_intent(clean_q):
-            return await self._handle_github_chat(question=clean_q, user_id=user_id)
-            raise InvalidRequestError("Question must be at least 2 characters long.")
+        graph = self._build_graph(conn=conn)
+        initial_state: RouteWiseState = {
+            "question": clean_q,
+            "top_k": top_k,
+            "user_id": user_id,
+        }
+        final_state = await graph.ainvoke(initial_state)
 
-        # 1 & 2. Database retrieval phase: query semantic RAG chunks & structured GTFS data
-        if conn is not None:
-            # Caller provided an active connection (e.g. unit test with mock connection)
-            rag_response = await self.rag_service.search(
-                conn=conn,
-                query=clean_q,
-                top_k=top_k,
-            )
-            transit_service = TransitService(conn)
-            structured_context = await self._fetch_structured_context(transit_service, clean_q)
+        if conn is not None and final_state.get("intent") != "github_tool":
             try:
                 if not conn.autocommit and hasattr(conn, "info") and conn.info.transaction_status != 0:
                     await conn.commit()
             except Exception as exc:
                 logger.debug("Non-critical commit check skipped: %s", exc)
-        else:
-            # Production: Acquire connection from pool strictly for DB retrieval,
-            # and release it back to the pool immediately before calling Gemini!
-            pool = get_db_pool()
-            if pool is None:
-                raise RuntimeError("Database connection pool is not initialized or unavailable.")
-            async with pool.connection() as pooled_conn:
-                rag_response = await self.rag_service.search(
-                    conn=pooled_conn,
-                    query=clean_q,
-                    top_k=top_k,
-                )
-                transit_service = TransitService(pooled_conn)
-                structured_context = await self._fetch_structured_context(transit_service, clean_q)
 
-        # Database connection is now completely released back to the pool!
-        # 3. Assemble prompt context
-        user_prompt = build_qa_prompt(
-            question=clean_q,
-            rag_chunks=rag_response.chunks,
-            structured_context=structured_context,
-        )
+        structured_ctx = final_state.get("structured_context")
+        grounding_sources = final_state.get("grounding_sources") or []
+        limitations = final_state.get("limitations") or []
+        answer = final_state.get("answer") or ""
 
-        # 4. Invoke Gemini with strict system instruction (safe async offload, zero DB connections held!)
-        answer = await self._generate_gemini_answer(user_prompt)
-
-        # 5. Build grounding sources citation list
-        grounding_sources = [
-            ChatGroundingSource(
-                chunk_id=c.chunk_id,
-                document_id=c.document_id,
-                title=c.title,
-                similarity=c.similarity,
+        if final_state.get("intent") != "github_tool":
+            logger.info(
+                "Chat completed: question='%s', sources=%d, structured_keys=%s",
+                clean_q[:60],
+                len(grounding_sources),
+                list(structured_ctx.keys()) if structured_ctx else [],
             )
-            for c in rag_response.chunks
-        ]
-
-        # 6. Assemble standard operational limitations
-        limitations = [
-            "Static GTFS schedule feed only; does not provide real-time GPS vehicle tracking or live arrival delays.",
-            "Trip travel times on the OMR corridor vary based on peak-hour Chennai traffic conditions.",
-            "Stops outside verified Greater Chennai bounds have quarantined coordinates and are excluded from map rendering.",
-        ]
-
-        logger.info(
-            "Chat completed: question='%s', sources=%d, structured_keys=%s",
-            clean_q[:60],
-            len(grounding_sources),
-            list(structured_context.keys()) if structured_context else [],
-        )
 
         return ChatResponse(
             question=clean_q,
             answer=answer,
             grounding_sources=grounding_sources,
-            structured_context_used=structured_context if structured_context else None,
+            structured_context_used=structured_ctx if structured_ctx else None,
             limitations=limitations,
         )
 
@@ -456,19 +446,7 @@ class ChatService:
 
     def _classify_and_raise_api_error(self, exc: errors.APIError) -> None:
         """Classifies Google GenAI APIError into domain-specific exception types."""
-        status_code = getattr(exc, "code", None)
-        msg = f"Gemini API error during chat generation: {exc}"
-
-        if status_code in (401, 403):
-            raise AuthenticationError(msg, original_error=exc, status_code=status_code)
-        elif status_code == 429:
-            raise RateLimitError(msg, original_error=exc, status_code=status_code)
-        elif status_code in (500, 502, 503, 504):
-            raise TransientServerError(msg, original_error=exc, status_code=status_code)
-        elif status_code in (400, 404):
-            raise InvalidRequestError(msg, original_error=exc, status_code=status_code)
-        else:
-            raise TransientServerError(msg, original_error=exc, status_code=status_code)
+        classify_and_raise_gemini_api_error(exc)
 
     @staticmethod
     def _is_github_intent(question: str) -> bool:
@@ -501,53 +479,16 @@ class ChatService:
         Sanitizes an MCP Pydantic input schema for Google Gemini function declarations.
         Strips user_id to enforce trusted context and normalizes types.
         """
-        props = {}
-        for k, v in input_schema.get("properties", {}).items():
-            if k == "user_id":
-                continue
-            p = dict(v)
-            if "anyOf" in p:
-                p["type"] = "STRING"
-                p.pop("anyOf", None)
-            else:
-                p["type"] = p.get("type", "STRING").upper()
-            p.pop("title", None)
-            props[k] = p
-        req = [r for r in input_schema.get("required", []) if r != "user_id"]
-        return {"type": "OBJECT", "properties": props, "required": req}
+        return clean_schema_for_gemini(input_schema)
 
     def _build_gemini_tools(self, mcp_tools: List[Any]) -> List[types.Tool]:
         """Builds Gemini types.Tool declarations from registered MCP tools."""
-        function_declarations = []
-        for t in mcp_tools:
-            if t.name.startswith("github_"):
-                cleaned_schema = self._clean_schema_for_gemini(t.input_schema)
-                fd = types.FunctionDeclaration(
-                    name=t.name,
-                    description=t.description,
-                    parameters=cleaned_schema,
-                )
-                function_declarations.append(fd)
-        return [types.Tool(function_declarations=function_declarations)]
+        return build_gemini_github_tools(mcp_tools)
 
     @staticmethod
     def _parse_mcp_call_result(call_result: Any) -> Dict[str, Any]:
         """Parses the MCP CallToolResult content into a dictionary."""
-        if getattr(call_result, "is_error", False):
-            error_msg = "Tool execution encountered an error."
-            if getattr(call_result, "content", None) and hasattr(call_result.content[0], "text"):
-                error_msg = call_result.content[0].text
-            return {"status": "error", "message": error_msg}
-
-        if getattr(call_result, "content", None) and len(call_result.content) > 0:
-            first_content = call_result.content[0]
-            if hasattr(first_content, "text"):
-                text_data = first_content.text
-                try:
-                    return json.loads(text_data)
-                except Exception:
-                    return {"status": "success", "raw_text": text_data}
-        return {"status": "success"}
+        return parse_mcp_call_result(call_result)
 
     async def _handle_github_chat(
         self,
@@ -684,29 +625,9 @@ class ChatService:
                     })
 
                     # Extract grounding source metadata
-                    if tool_name == "github_list_repositories" and "repositories" in parsed_res:
-                        for repo in parsed_res.get("repositories", [])[:5]:
-                            repo_name = repo.get("name") or repo.get("full_name") or "repo"
-                            grounding_sources.append(
-                                ChatGroundingSource(
-                                    chunk_id=str(repo.get("id", repo_name)),
-                                    document_id=repo.get("full_name", repo_name),
-                                    title=f"GitHub Repository: {repo_name}",
-                                    similarity=1.0,
-                                )
-                            )
-                    elif "owner" in tool_args and "repo" in tool_args:
-                        ref_title = f"{tool_name}: {tool_args['owner']}/{tool_args['repo']}"
-                        if "path" in tool_args and tool_args["path"]:
-                            ref_title += f" ({tool_args['path']})"
-                        grounding_sources.append(
-                            ChatGroundingSource(
-                                chunk_id=f"{tool_args['owner']}/{tool_args['repo']}",
-                                document_id=tool_name,
-                                title=ref_title,
-                                similarity=1.0,
-                            )
-                        )
+                    grounding_sources.extend(
+                        extract_github_grounding_sources(tool_name, tool_args, parsed_res)
+                    )
 
                     response_parts.append(
                         types.Part.from_function_response(
