@@ -15,6 +15,8 @@ from app.ai.rag.embeddings.embedding_service import (
     RateLimitError,
     TransientServerError,
 )
+from app.core.auth import get_current_user
+from app.core.rate_limiter import rate_limit_chat_dependency
 from app.db.pool import get_db
 from app.schemas.rag import ChatRequest, ChatResponse
 from app.services.chat_service import ChatService
@@ -49,6 +51,8 @@ def get_chat_service() -> ChatService:
 async def ask_transit_assistant(
     request: ChatRequest,
     service: ChatService = Depends(get_chat_service),
+    current_user: dict = Depends(get_current_user),
+    _rate_limit: None = Depends(rate_limit_chat_dependency),
 ) -> ChatResponse:
     """
     Execute grounded transit question answering.
@@ -60,10 +64,12 @@ async def ask_transit_assistant(
     Returns:
         ChatResponse: Grounded answer with citations, structured context, and limitations.
     """
+    user_id = current_user.get("id") or current_user.get("user_id") if isinstance(current_user, dict) else None
     try:
         return await service.ask(
             question=request.question,
             top_k=request.top_k,
+            user_id=str(user_id) if user_id else None,
         )
     except AuthenticationError as exc:
         logger.error("Chat authentication error: %s", exc)

@@ -13,6 +13,8 @@ from app.ai.rag.embeddings.embedding_service import (
     RateLimitError,
     TransientServerError,
 )
+from app.core.auth import get_current_user
+from app.core.rate_limiter import rate_limit_rag_dependency
 from app.db.pool import get_db
 from app.schemas.rag import RAGSearchRequest, RAGSearchResponse
 from app.services.rag_service import RAGService
@@ -45,6 +47,8 @@ async def semantic_search(
     request: RAGSearchRequest,
     conn: psycopg.AsyncConnection = Depends(get_db),
     service: RAGService = Depends(get_rag_service),
+    current_user: dict = Depends(get_current_user),
+    _rate_limit: None = Depends(rate_limit_rag_dependency),
 ) -> RAGSearchResponse:
     """
     Execute semantic similarity search for a transport query.

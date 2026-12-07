@@ -22,6 +22,7 @@ from app.ai.rag.embeddings.embedding_service import (
     TransientServerError,
 )
 from app.api.v1.endpoints.rag import get_rag_service
+from app.core.auth import get_current_user
 from app.db.pool import get_db
 from app.main import app
 from app.schemas.rag import RAGSearchRequest, RAGSearchResponse
@@ -332,6 +333,12 @@ class TestRAGSearchAPIEndpoint(unittest.TestCase):
         # Override dependencies
         app.dependency_overrides[get_rag_service] = lambda: self.mock_rag_service
         app.dependency_overrides[get_db] = lambda: AsyncMock()
+        app.dependency_overrides[get_current_user] = lambda: {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "user_id": "00000000-0000-0000-0000-000000000001",
+            "email": "test@example.com",
+            "role": "authenticated",
+        }
 
     def tearDown(self):
         app.dependency_overrides.clear()

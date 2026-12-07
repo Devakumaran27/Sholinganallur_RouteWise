@@ -7,6 +7,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Query, status
 import psycopg
 
+from app.core.auth import get_current_user
 from app.db.pool import get_db
 from app.schemas.transit import DirectJourneyResponse
 from app.services.transit_service import TransitService
@@ -40,6 +41,7 @@ async def get_direct_journeys(
         description="Maximum journey options to return (default 10, max 50)",
     ),
     conn: psycopg.AsyncConnection = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
 ) -> DirectJourneyResponse:
     """
     Retrieve direct bus runs connecting the Sholinganallur transit corridor to T. Nagar (CIT Nagar).

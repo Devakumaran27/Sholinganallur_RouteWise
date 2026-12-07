@@ -6,6 +6,7 @@ Purpose: Domain service for semantic RAG retrieval using Gemini query embeddings
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Dict, List, Optional
 
@@ -39,6 +40,7 @@ class RAGService:
         query: str,
         top_k: int = 5,
         chunk_type: Optional[str] = None,
+        query_embedding: Optional[List[float]] = None,
     ) -> RAGSearchResponse:
         """
         Execute semantic similarity retrieval for a user question.
@@ -48,6 +50,8 @@ class RAGService:
             query: Natural language transport query.
             top_k: Maximum number of top chunks to retrieve (default: 5).
             chunk_type: Optional category filter (e.g., 'corridor_guide', 'route_profile', 'stop_profile').
+            query_embedding: Optional precomputed 768-dimensional query embedding vector.
+                             When omitted, generates the embedding via asyncio.to_thread().
 
         Returns:
             RAGSearchResponse: Ranked semantic chunks with cosine similarity scores.
@@ -61,8 +65,14 @@ class RAGService:
         """
         cleaned_query = query.strip()
 
-        # 1. Generate query embedding via Gemini SDK (task_type=RETRIEVAL_QUERY, 768 dims)
-        query_vector = self.embedding_service.embed_query(cleaned_query)
+        # 1. Use precomputed vector if supplied; otherwise offload blocking Gemini embedding call
+        if query_embedding is not None:
+            query_vector = query_embedding
+        else:
+            query_vector = await asyncio.to_thread(
+                self.embedding_service.embed_query,
+                cleaned_query,
+            )
 
         # 2. Parameterized SQL query utilizing HNSW vector index (idx_rag_chunks_hnsw)
         # Cosine distance (<=>) ranges from 0.0 (identical) to 2.0 (diametrically opposite).

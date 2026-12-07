@@ -1,6 +1,7 @@
 import logging
 from fastapi import APIRouter, status
 from fastapi.responses import JSONResponse
+from app.db.pool import get_db_pool
 from app.db.connections import get_connection
 
 logger = logging.getLogger("uvicorn.error")
@@ -15,54 +16,48 @@ router = APIRouter(prefix="/api/database", tags=["Database"])
 )
 async def database_health():
     """
-    Checks and reports active database connectivity, PostgreSQL server version,
-    and pgvector extension details without exposing any sensitive credentials.
+    Checks active database connectivity and pgvector readiness
+    using the application connection pool without disclosing internal
+    server versions or database identifiers.
     """
     try:
-        conn = await get_connection()
-        async with conn:
-            # Fetch current database name and PostgreSQL version
-            res = await (
-                await conn.execute("SELECT current_database(), version();")
-            ).fetchone()
-            db_name = res[0]
-            raw_version = res[1]
-            server_version = " ".join(raw_version.split()[:2])
+        pool = get_db_pool()
+        if pool is not None:
+            async with pool.connection() as conn:
+                await conn.execute("SELECT 1;")
+                ext_res = await (
+                    await conn.execute(
+                        "SELECT 1 FROM pg_extension WHERE extname = 'vector';"
+                    )
+                ).fetchone()
+        else:
+            conn = await get_connection()
+            async with conn:
+                await conn.execute("SELECT 1;")
+                ext_res = await (
+                    await conn.execute(
+                        "SELECT 1 FROM pg_extension WHERE extname = 'vector';"
+                    )
+                ).fetchone()
 
-            # Query pgvector extension registration and schema
-            ext_res = await (
-                await conn.execute(
-                    """
-                    SELECT e.extname, e.extversion, n.nspname AS schema_name
-                    FROM pg_extension e
-                    JOIN pg_namespace n ON n.oid = e.extnamespace
-                    WHERE e.extname = 'vector';
-                    """
-                )
-            ).fetchone()
-
-            pgvector_info = {
-                "installed": ext_res is not None,
-                "version": ext_res[1] if ext_res else None,
-                "schema": ext_res[2] if ext_res else None,
-            }
-
-            return JSONResponse(
-                status_code=status.HTTP_200_OK,
-                content={
-                    "status": "connected",
-                    "database": db_name,
-                    "server_version": server_version,
-                    "pgvector": pgvector_info,
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "status": "healthy",
+                "database": "connected",
+                "pgvector": {
+                    "installed": ext_res is not None,
                 },
-            )
+            },
+        )
 
     except ValueError as ve:
         logger.warning("[Database Health] Configuration warning: %s", ve)
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={
-                "status": "unconfigured",
+                "status": "unhealthy",
+                "database": "unconfigured",
                 "message": "Database connection is not configured.",
                 "pgvector": {"installed": False},
             },
@@ -72,9 +67,9 @@ async def database_health():
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={
-                "status": "disconnected",
-                "message": "Database connection check failed.",
+                "status": "unhealthy",
+                "database": "disconnected",
+                "message": "Database connectivity check failed.",
                 "pgvector": {"installed": False},
             },
         )
-

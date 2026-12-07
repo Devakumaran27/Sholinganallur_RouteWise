@@ -1,7 +1,7 @@
 import os
 import re
 from typing import Any, Dict, List, Optional, Union
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,9 +22,12 @@ class Settings(BaseSettings):
     PORT: int = 8000
     LOG_LEVEL: str = "INFO"
 
-    # API Keys & Database Secrets (loaded from environment)
     GEMINI_API_KEY: Optional[str] = None
     DATABASE_URL: Optional[str] = None
+
+    # Supabase Auth Configuration
+    SUPABASE_URL: Optional[str] = None
+    SUPABASE_PUBLISHABLE_KEY: Optional[str] = None
 
     # Database Connection Pool Settings
     DB_POOL_MIN_SIZE: int = 2
@@ -57,6 +60,50 @@ class Settings(BaseSettings):
     GEMINI_CHAT_MODEL: str = "gemini-3.5-flash-lite"
     GEMINI_CHAT_TEMPERATURE: float = 0.2
     GEMINI_CHAT_MAX_TOKENS: int = 2048
+    GEMINI_CHAT_TIMEOUT_MS: int = 30000
+    GEMINI_GITHUB_TIMEOUT_MS: int = 45000
+
+    @field_validator("GEMINI_CHAT_TIMEOUT_MS", "GEMINI_GITHUB_TIMEOUT_MS")
+    @classmethod
+    def validate_positive_timeout_ms(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("Gemini HTTP timeout_ms must be a positive integer.")
+        return v
+
+    # Crowd Advisor & Multi-LLM Provider Configuration (Phase 8)
+    CROWD_CACHE_TTL_SECONDS: int = 86400
+    CROWD_RETRY_ATTEMPTS: int = 3
+    CALENDARIFIC_API_KEY: Optional[str] = None
+    PRIMARY_LLM_PROVIDER: str = "gemini"
+    FALLBACK_LLM_PROVIDERS: str = "groq,nvidia"
+    # Crowd Advisor-specific LLM provider configuration (NVIDIA primary with Groq/Gemini fallbacks)
+    CROWD_ADVISOR_PRIMARY_PROVIDER: str = "nvidia"
+    CROWD_ADVISOR_FALLBACK_PROVIDERS: str = "groq,gemini"
+    # Groq configuration
+    GROQ_API_KEY: Optional[str] = None
+    GROQ_CHAT_MODEL: str = "openai/gpt-oss-20b"
+    GROQ_BASE_URL: Optional[str] = None
+    GROQ_TIMEOUT_SECONDS: int = 30
+    # NVIDIA configuration
+    NVIDIA_API_KEY: Optional[str] = None
+    NVIDIA_CHAT_MODEL: str = "nvidia/nemotron-3.5-bolt-e4b"
+    NVIDIA_BASE_URL: Optional[str] = None
+    NVIDIA_TIMEOUT_SECONDS: int = 30
+
+    # Dedicated RouteWise Model Context Protocol (MCP) Access Token
+    ROUTEWISE_MCP_ACCESS_TOKEN: Optional[str] = None
+
+    # GitHub App Integration & Plugin Configuration (Phase 7)
+    GITHUB_APP_ID: Optional[str] = None
+    GITHUB_APP_SLUG: Optional[str] = None
+    GITHUB_CLIENT_ID: Optional[str] = None
+    GITHUB_CLIENT_SECRET: Optional[str] = None
+    GITHUB_PRIVATE_KEY: Optional[str] = None
+    GITHUB_CALLBACK_URL: Optional[str] = "http://localhost:8000/api/v1/plugins/github/callback"
+    GITHUB_WEBHOOK_SECRET: Optional[str] = None
+    GITHUB_TOKEN_ENCRYPTION_KEY: Optional[str] = None
+    GITHUB_OAUTH_STATE_SECRET: Optional[str] = None
+    FRONTEND_URL: str = "http://localhost:5173"
 
     # Backwards-compatibility alias
     @property
@@ -199,6 +246,100 @@ class Settings(BaseSettings):
         if v < 1:
             raise ValueError(f"DB_POOL_MAX_SIZE must be >= 1, got {v}")
         return v
+
+    @field_validator("SUPABASE_URL", mode="before")
+    @classmethod
+    def validate_supabase_url(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            cleaned = v.strip()
+            return cleaned.rstrip("/") if cleaned else None
+        return v
+
+    @field_validator("SUPABASE_PUBLISHABLE_KEY", mode="before")
+    @classmethod
+    def validate_supabase_publishable_key(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            cleaned = v.strip()
+            return cleaned if cleaned else None
+        return v
+
+    @field_validator("ENVIRONMENT", mode="before")
+    @classmethod
+    def validate_environment(cls, v: Any) -> str:
+        if isinstance(v, str):
+            return v.strip().lower()
+        return "development"
+
+    @model_validator(mode="after")
+    def enforce_production_safety(self) -> "Settings":
+        env = (self.ENVIRONMENT or "").strip().lower()
+        if env == "production":
+            # Force DEBUG to False in production regardless of input
+            self.DEBUG = False
+            # Default HOST to 0.0.0.0 in production to accept container traffic
+            if self.HOST == "127.0.0.1":
+                self.HOST = "0.0.0.0"
+
+            # 1. DATABASE_URL must be configured with valid credentials
+            db_url = (self.DATABASE_URL or "").strip()
+            if not db_url or any(ph in db_url for ph in ("your_password", "your_project_ref", "example.com")):
+                raise ValueError("DATABASE_URL must be configured with valid production credentials.")
+
+            # 2. GITHUB_TOKEN_ENCRYPTION_KEY must be a valid 32-byte Fernet key
+            enc_key = (self.GITHUB_TOKEN_ENCRYPTION_KEY or "").strip()
+            if not enc_key or enc_key == "your_token_encryption_key_here":
+                raise ValueError("GITHUB_TOKEN_ENCRYPTION_KEY must be configured with a valid 32-byte Fernet key in production.")
+            try:
+                from cryptography.fernet import Fernet
+                Fernet(enc_key.encode("utf-8") if isinstance(enc_key, str) else enc_key)
+            except Exception as exc:
+                raise ValueError(
+                    "Invalid GITHUB_TOKEN_ENCRYPTION_KEY in production: must be a valid 32-byte url-safe base64-encoded Fernet key."
+                ) from exc
+
+            # 3. GITHUB_OAUTH_STATE_SECRET must be configured and >= 16 characters
+            state_secret = (self.GITHUB_OAUTH_STATE_SECRET or "").strip()
+            if not state_secret or state_secret in ("your_oauth_state_secret_here", "mock_oauth_state_secret") or len(state_secret) < 16:
+                raise ValueError("GITHUB_OAUTH_STATE_SECRET must be configured with at least 16 characters in production.")
+
+            # 4. GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET when GitHub integration is enabled
+            github_enabled = bool(
+                self.GITHUB_APP_ID
+                or self.GITHUB_APP_SLUG
+                or self.GITHUB_CLIENT_ID
+                or self.GITHUB_CLIENT_SECRET
+            )
+            if github_enabled:
+                cid = (self.GITHUB_CLIENT_ID or "").strip()
+                csecret = (self.GITHUB_CLIENT_SECRET or "").strip()
+                if not cid or cid in ("mock_github_client_id", "your_github_client_id_here") or \
+                   not csecret or csecret in ("mock_github_client_secret", "your_github_client_secret_here"):
+                    raise ValueError("GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET must be configured with valid credentials when GitHub integration is enabled.")
+
+            # 5. GEMINI_API_KEY when Gemini is an active required LLM provider
+            active_providers = {self.PRIMARY_LLM_PROVIDER.lower()}
+            if self.FALLBACK_LLM_PROVIDERS:
+                active_providers.update(p.strip().lower() for p in self.FALLBACK_LLM_PROVIDERS.split(",") if p.strip())
+            if self.CROWD_ADVISOR_PRIMARY_PROVIDER:
+                active_providers.add(self.CROWD_ADVISOR_PRIMARY_PROVIDER.lower())
+            if self.CROWD_ADVISOR_FALLBACK_PROVIDERS:
+                active_providers.update(p.strip().lower() for p in self.CROWD_ADVISOR_FALLBACK_PROVIDERS.split(",") if p.strip())
+
+            if "gemini" in active_providers:
+                gemini_key = (self.GEMINI_API_KEY or "").strip()
+                if not gemini_key or gemini_key in ("your_gemini_api_key_here", "your_api_key_here"):
+                    raise ValueError("GEMINI_API_KEY is required in production when Gemini is configured as an active LLM provider.")
+
+            # 6. ROUTEWISE_MCP_ACCESS_TOKEN must be configured with >= 32 chars
+            mcp_token = (self.ROUTEWISE_MCP_ACCESS_TOKEN or "").strip()
+            if not mcp_token or mcp_token in ("rtw_mcp_your_token_here", "your_token_here") or len(mcp_token) < 32:
+                raise ValueError("ROUTEWISE_MCP_ACCESS_TOKEN must be configured with at least 32 characters in production.")
+
+        return self
 
     def __repr__(self) -> str:
         """

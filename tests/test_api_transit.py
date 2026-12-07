@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi import HTTPException, status
 from fastapi.testclient import TestClient
 
+from app.core.auth import get_current_user
 from app.db.pool import get_db
 from app.main import app
 from app.services.transit_service import TransitService, parse_gtfs_time_to_seconds
@@ -317,6 +318,12 @@ class TestTransitAPIEndpoints(unittest.TestCase):
             yield self.mock_conn
 
         app.dependency_overrides[get_db] = override_get_db
+        app.dependency_overrides[get_current_user] = lambda: {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "user_id": "00000000-0000-0000-0000-000000000001",
+            "email": "test@example.com",
+            "role": "authenticated",
+        }
         self.client = TestClient(app, raise_server_exceptions=False)
 
     def tearDown(self):
